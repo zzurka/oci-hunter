@@ -1,0 +1,5 @@
+# Workflow sadrzi bash koji se izvrsava na Linux runneru - CRLF bi ga polomio.
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.sh   text eol=lf
+*.ps1  text eol=crlf
