@@ -2,9 +2,9 @@ name: OCI A1 capacity hunt
 
 on:
   schedule:
-    # Svakih 30 minuta, 03:00-09:00 UTC = 05:00-11:00 po nasem vremenu (najbolji prozor).
-    # ~14 pokretanja dnevno, oko 1300 min/mesec - staje u besplatnu kvotu privatnog repoa.
-    # Ako je repo javan (neograniceni minuti), slobodno stavi: '*/10 * * * *'
+    # GitHub odbaci ~80% okidanja gustog cron-a (mereno: '*/10' se stvarno izvrsi
+    # jednom u ~55 min). Zato cron NIJE izvor ritma - on samo restartuje petlju
+    # ako je prethodno pokretanje isteklo. Ritam pravi petlja unutar job-a.
     - cron: '*/10 * * * *'
   workflow_dispatch:
 
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 55
     env:
       OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
       OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
@@ -23,82 +23,129 @@ jobs:
       OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
       OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
       STACK_PREFIX: calibraq
+      # Minuti lova po pokretanju. Mora biti manje od timeout-minutes iznad.
+      HUNT_MINUTES: '50'
+      # Koliko sekundi cekamo ishod jednog apply job-a. Capacity greska stigne
+      # za ~12s; ako job dotle nije zavrsio, ostavljamo ga i idemo dalje.
+      JOB_WAIT_SECONDS: '90'
+      # Pauza izmedju dva puna kruga kroz sve stack-ove.
+      PASS_PAUSE_SECONDS: '30'
 
     steps:
       - name: Instaliraj OCI CLI
         run: pip install --quiet oci-cli
 
-      - name: Prekini ako instanca vec postoji
+      - name: Lovi kapacitet u petlji
         run: |
-          set -euo pipefail
-          EXISTING=$(oci compute instance list \
-            --compartment-id "$OCI_CLI_TENANCY" --all --output json \
-            | jq -r '.data[] | select(.["lifecycle-state"] != "TERMINATED")
-                     | "\(.["display-name"]) [\(.["lifecycle-state"])]"')
-          if [ -n "$EXISTING" ]; then
-            echo "Instanca vec postoji, nista se ne pokrece:"
-            echo "$EXISTING"
-            echo "STOP=1" >> "$GITHUB_ENV"
-          else
-            echo "Nema aktivnih instanci - nastavljam."
-            echo "STOP=0" >> "$GITHUB_ENV"
-          fi
+          set -uo pipefail
 
-      - name: Pokusaj apply na jednom stack-u
-        if: env.STOP == '0'
-        run: |
-          set -euo pipefail
+          DEADLINE=$(( $(date +%s) + HUNT_MINUTES * 60 ))
+
+          # --- pomocne funkcije -------------------------------------------------
+
+          # Ispise sve instance koje nisu TERMINATED (prazno ako ih nema).
+          postojece_instance() {
+            oci compute instance list \
+              --compartment-id "$OCI_CLI_TENANCY" --all --output json 2>/dev/null \
+              | jq -r '.data[]? | select(.["lifecycle-state"] != "TERMINATED")
+                       | "\(.["display-name"]) [\(.["lifecycle-state"])]"'
+          }
+
+          # --- stack-ovi --------------------------------------------------------
 
           mapfile -t STACKS < <(oci resource-manager stack list \
             --compartment-id "$OCI_CLI_TENANCY" --lifecycle-state ACTIVE --all --output json \
             | jq -r --arg p "$STACK_PREFIX" \
-                '.data[] | select(.["display-name"] | startswith($p)) | .id' | sort)
+                '.data[] | select(.["display-name"] | startswith($p))
+                 | "\(.id)\t\(.["display-name"])"' | sort -t$'\t' -k2)
 
           COUNT=${#STACKS[@]}
           if [ "$COUNT" -eq 0 ]; then
-            echo "Nije pronadjen nijedan stack sa prefiksom '$STACK_PREFIX'."
+            echo "Nije pronadjen nijedan ACTIVE stack sa prefiksom '$STACK_PREFIX'."
             exit 1
           fi
+          echo "Pronadjeno stack-ova: $COUNT"
+          printf '  - %s\n' "${STACKS[@]#*$'\t'}"
+          echo
 
-          # Rotacija: svako pokretanje uzima sledeci stack po redu.
-          IDX=$(( ${GITHUB_RUN_NUMBER:-0} % COUNT ))
-          STACK="${STACKS[$IDX]}"
-          NAME=$(oci resource-manager stack get --stack-id "$STACK" \
-                 --query 'data."display-name"' --raw-output)
+          # --- glavna petlja ----------------------------------------------------
 
-          echo "Stack $((IDX + 1))/$COUNT: $NAME"
+          PASS=0
+          POKUSAJA=0
 
-          JOB_ID=$(oci resource-manager job create-apply-job \
-            --stack-id "$STACK" \
-            --execution-plan-strategy AUTO_APPROVED \
-            --query 'data.id' --raw-output)
-          echo "Job: $JOB_ID"
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            PASS=$((PASS + 1))
 
-          # Sami pratimo stanje - oci --wait pise poruke na stderr i kvari JSON.
-          STATE=UNKNOWN
-          for _ in $(seq 1 40); do
-            STATE=$(oci resource-manager job get --job-id "$JOB_ID" \
-                    --query 'data."lifecycle-state"' --raw-output)
-            case "$STATE" in
-              SUCCEEDED|FAILED|CANCELED) break ;;
-            esac
-            sleep 15
+            # Provera pre SVAKOG kruga, ne samo na pocetku: paralelni lovac
+            # (Task Scheduler na lokalnoj masini) je mozda vec uhvatio instancu,
+            # a dve instance probijaju Always Free kvotu od 4 OCPU / 24 GB.
+            EXISTING=$(postojece_instance)
+            if [ -n "$EXISTING" ]; then
+              echo "Instanca vec postoji - prekidam lov:"
+              echo "$EXISTING"
+              exit 0
+            fi
+
+            echo "===== Krug $PASS ($(date -u '+%H:%M:%SZ')) ====="
+
+            for ENTRY in "${STACKS[@]}"; do
+              [ "$(date +%s)" -lt "$DEADLINE" ] || break
+
+              STACK="${ENTRY%%$'\t'*}"
+              NAME="${ENTRY#*$'\t'}"
+              POKUSAJA=$((POKUSAJA + 1))
+
+              JOB_ID=$(oci resource-manager job create-apply-job \
+                --stack-id "$STACK" \
+                --execution-plan-strategy AUTO_APPROVED \
+                --query 'data.id' --raw-output 2>/dev/null) || JOB_ID=""
+
+              if [ -z "$JOB_ID" ]; then
+                echo "  $NAME: nije uspelo kreiranje job-a (preskacem)"
+                continue
+              fi
+
+              # Sami pratimo stanje - 'oci --wait' pise poruke na stderr i kvari JSON.
+              STATE=UNKNOWN
+              WAITED=0
+              while [ "$WAITED" -lt "$JOB_WAIT_SECONDS" ]; do
+                STATE=$(oci resource-manager job get --job-id "$JOB_ID" \
+                        --query 'data."lifecycle-state"' --raw-output 2>/dev/null) || STATE=UNKNOWN
+                case "$STATE" in
+                  SUCCEEDED|FAILED|CANCELED) break ;;
+                esac
+                sleep 10
+                WAITED=$((WAITED + 10))
+              done
+
+              case "$STATE" in
+                SUCCEEDED)
+                  echo
+                  echo "USPELO! Instanca je kreirana preko stack-a: $NAME"
+                  oci compute instance list --compartment-id "$OCI_CLI_TENANCY" --all \
+                    --query 'data[].{ime:"display-name",stanje:"lifecycle-state"}' --output table
+                  echo
+                  echo "SLEDECI KORAK: iskljuci ovaj workflow i lokalni Task Scheduler zadatak."
+                  # Namerni fail: GitHub podrazumevano salje mejl samo za NEUSPESNE
+                  # workflow-e, pa je ovo najlaksi nacin da odmah dobijes obavestenje.
+                  # Ako ti to smeta, zameni sledecu liniju sa 'exit 0'.
+                  exit 1
+                  ;;
+                FAILED)
+                  RAZLOG=$(oci resource-manager job get-job-logs --job-id "$JOB_ID" --output json 2>/dev/null \
+                           | jq -r '.data[]?.message // empty' | grep -ioE "out of host capacity|[Ee]rror:.*" | tail -1)
+                  echo "  $NAME: ${RAZLOG:-FAILED}"
+                  ;;
+                *)
+                  # Job jos radi - ne cekamo ga, sledeci krug ce svakako probati ponovo.
+                  echo "  $NAME: jos u toku ($STATE), ne cekam"
+                  ;;
+              esac
+            done
+
+            echo
+            sleep "$PASS_PAUSE_SECONDS"
           done
-          echo "Ishod: $STATE"
 
-          if [ "$STATE" = "FAILED" ]; then
-            oci resource-manager job get-job-logs --job-id "$JOB_ID" --output json 2>/dev/null \
-              | jq -r '.data[]?.message // empty' | grep -iE "error|capacity" | tail -3 || true
-          fi
-
-          if [ "$STATE" = "SUCCEEDED" ]; then
-            echo "USPELO! Instanca je kreirana preko stack-a: $NAME"
-            oci compute instance list --compartment-id "$OCI_CLI_TENANCY" --all \
-              --query 'data[].{ime:"display-name",stanje:"lifecycle-state"}' --output table
-            # Namerni fail: GitHub podrazumevano salje mejl samo za NEUSPESNE
-            # workflow-e, pa je ovo najlaksi nacin da odmah dobijes obavestenje.
-            # Ako ti to smeta, obrisi sledecu liniju.
-            exit 1
-          fi
-
-          echo "Nema kapaciteta - sledeci pokusaj po rasporedu."
+          echo "Isteklo vreme ovog pokretanja. Krugova: $PASS, pokusaja: $POKUSAJA."
+          echo "Nema kapaciteta - sledece pokretanje po rasporedu."
