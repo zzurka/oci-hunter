@@ -42,6 +42,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Guta 'append an extra line with OCI_API_KEY' upozorenje na svakom pozivu.
+$env:SUPPRESS_LABEL_WARNING = 'True'
+
 # --- log -------------------------------------------------------------------
 
 $logDir = Split-Path -Parent $LogPath
@@ -67,8 +70,11 @@ if (-not $oci) {
 # --query trazi navodnike unutar navodnika, sto PowerShell nepredvidivo prosledjuje.
 function Invoke-Oci {
     param([string[]] $OciArgs)
-    $raw = & $oci @OciArgs --output json 2>$null
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($raw)) { return $null }
+    $raw = (& $oci @OciArgs --output json 2>$null) -join "`n"
+    if ($LASTEXITCODE -ne 0) { return $null }
+    # PAZI: za praznu listu OCI CLI vrati exit 0 i POTPUNO prazan izlaz, ne '{"data":[]}'.
+    # Bez ove grane prazan rezultat bi se citao kao greska i lovac nikad ne bi krenuo.
+    if ([string]::IsNullOrWhiteSpace($raw)) { return [pscustomobject]@{ data = @() } }
     try { return $raw | ConvertFrom-Json } catch { return $null }
 }
 
@@ -101,7 +107,9 @@ if ($null -eq $instances) {
     exit 1
 }
 
-$live = @($instances.data | Where-Object { $_.'lifecycle-state' -ne 'TERMINATED' })
+# '$_ -and' nije suvisno: PowerShell propusta $null kroz pipeline kao JEDAN objekat,
+# pa bi bez toga prazan rezultat ispao kao "postoji 1 instanca" i ugasio lov.
+$live = @($instances.data | Where-Object { $_ -and $_.'lifecycle-state' -ne 'TERMINATED' })
 if ($live.Count -gt 0) {
     $imena = ($live | ForEach-Object { "$($_.'display-name') [$($_.'lifecycle-state')]" }) -join ', '
     Write-Log "Instanca vec postoji ($imena) - nema sta da se lovi."
@@ -118,7 +126,7 @@ if ($null -eq $stacksResp) {
 }
 
 $stacks = @($stacksResp.data |
-            Where-Object { $_.'display-name' -like "$StackPrefix*" } |
+            Where-Object { $_ -and $_.'display-name' -like "$StackPrefix*" } |
             Sort-Object 'display-name')
 
 if ($stacks.Count -eq 0) {
