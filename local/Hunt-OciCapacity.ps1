@@ -35,6 +35,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Pandan 'set +e' u workflow-u: neuspeo 'oci launch' je ovde NORMALNO stanje,
+# ne greska. Ako je ovo $true (moze se ukljuciti u PS 7.3+ ili u profilu),
+# prvi non-zero izlaz native komande digao bi izuzetak i prekinuo krug.
+$PSNativeCommandUseErrorActionPreference = $false
+
 $env:SUPPRESS_LABEL_WARNING = 'True'
 
 $oci = (Get-Command oci -ErrorAction SilentlyContinue).Source

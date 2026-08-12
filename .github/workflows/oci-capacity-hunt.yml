@@ -44,6 +44,11 @@ jobs:
 
       - name: Lovi kapacitet direktno preko LaunchInstance
         run: |
+          # GitHub pokrece ovaj blok kao 'bash -e {0}'. Bez izricitog 'set +e'
+          # prvi neuspeli 'oci launch' ubija skriptu pre nego sto stigne
+          # 'RC=$?' - a neuspeh je ovde NORMALNO stanje, ne greska.
+          # Tako je pao run #148: mrtav 3 s posle "Krug 1".
+          set +e
           set -uo pipefail
 
           DEADLINE=$(( $(date +%s) + HUNT_MINUTES * 60 ))
